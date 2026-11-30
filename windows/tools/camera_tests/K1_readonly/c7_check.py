@@ -1,10 +1,14 @@
 """A7C (ILCE-7C, firmware 2.03) kit 1: read-only service-mode check. Nothing is written to the camera.
 
-Port of the A7 III kit 1 (a7m3_map/camera_tests/K1_readonly/m3_check.py, m3kit1_v1). Same session, same three
-commands, same guard. One change: the file-read answers 'missing', 'too large for the camera's service buffer' and
-'changed during the read' are named and kept apart from 'differs', so a 17 MB av-cam.bin the camera cannot buffer
-is reported as NOT COMPARED instead of NOT MATCHING (status codes from the A7C's libJiritsu.so adj_cmd_get_file2 at
-0x5fe8, a7c_map C7-F006).
+Port of the A7 III kit 1 (a7m3_map/camera_tests/K1_readonly/m3_check.py, m3kit1_v1). Same session, same file-read
+commands, same guard. Changes for the A7C:
+  - the file-read answers 'missing', 'too large for the camera's service buffer' and 'changed during the read' are
+    named and kept apart from 'differs', so a 17 MB av-cam.bin the camera cannot buffer is reported as NOT COMPARED
+    instead of NOT MATCHING (status codes from the A7C's libJiritsu.so adj_cmd_get_file2 at 0x5fe8, a7c_map C7-F006);
+  - if DeviceInfo.xml returns 0x10000004 (service partition did not mount because /tmp/jiritsu does not exist),
+    JIRITSU_MOUNT (0x1001/0x4002) is sent lazily with 00 00 to create and mount /tmp/jiritsu, DeviceInfo.xml is
+    read once more, and 00 01 unmounts and removes /tmp/jiritsu in finally: before STOP_SENSER. Units that already
+    have /tmp/jiritsu receive zero JIRITSU_MOUNT packets.
 
 What it does, in one service session (camera in USB Mass Storage mode):
   1. switches the camera into service mode and logs in with PMCA-RE's public keys (as for the A7 IV / A7 III kits);
@@ -17,11 +21,13 @@ What it does, in one service session (camera in USB Mass Storage mode):
        /system/av-cam.bin               the imaging/recording program (17 MB)
        /setting/DmmConfig.bin           memory configuration (optional: may be missing)
        /proc/cpuinfo, /proc/iomem       expected empty (optional)
-  4. always sends the stop request.
+  4. if this session mounted /tmp/jiritsu, unmounts and removes it (JIRITSU_MOUNT 00 01);
+  5. always sends the stop request.
 
-Only three service commands can leave the PC: READ_HASP, SET_FILE_PATH (for the paths above only) and GET_FILE2.
-The guards in CT1_usb_first_contact/ct1_common.py refuse anything else before a byte is sent. No setting, file or
-memory is written; no settings backup is read (it would carry personal data).
+Only four service commands can leave the PC: READ_HASP, SET_FILE_PATH (for the paths above only), GET_FILE2, and
+JIRITSU_MOUNT (00 00 once if DeviceInfo.xml returns 0x10000004, and 00 01 once on exit if this session mounted it).
+The guards in CT1_usb_first_contact/ct1_common.py and MountGuard here refuse anything else before a byte is sent.
+No setting, file or memory is written; no settings backup is read (it would carry personal data).
 
   python -I -B c7_check.py --dry-run                    list exactly what would be sent (simulated camera)
   python -I -B c7_check.py --selftest                   run the checks against the simulated camera
@@ -65,14 +71,21 @@ FILES = (
     ("/proc/iomem", False, False),
 )
 
-# GET_FILE2 inner status words (A7C libJiritsu.so adj_cmd_get_file2 0x5fe8; the A7 IV's are the same, CT7):
+JIRITSU_MOUNT = 0x4002                            # @JIRITSU_MOUNT in libsencore.so (0x330a0 / 0x51864)
+MOUNT_FORM, UNMOUNT_FORM = b"\x00\x00", b"\x00\x01"
+ST_NO_MOUNT = 0x10000004
+
+# Inner status words (A7C libJiritsu.so adj_cmd_get_file2 0x5fe8 and cmd_mount 0x64d0):
 STATUS_NAMES = {
     0: "read",
-    0x10000004: "service partition did not mount",
+    ST_NO_MOUNT: "service partition did not mount",
+    0x10000005: "service partition did not unmount",
     0x10000006: "missing (stat failed)",
-    0x10000015: "too large for the camera's service buffer",
     0x10000008: "could not be opened",
     0x1000000A: "changed during the read",
+    0x1000000D: "could not create /tmp/jiritsu",
+    0x1000000E: "could not remove /tmp/jiritsu",
+    0x10000015: "too large for the camera's service buffer",
 }
 
 
@@ -84,14 +97,49 @@ def wire(path):
 PATHS = tuple(wire(p) for p, _r, _k in FILES)
 
 # The complete list of service packets this kit may send: (packet type, category, code) -> (name, payload test).
-# Category 0x1001 codes are the A7C's own (libsencore routing rows, a7c_map C7-F004, identical to the A7 III's and
-# the A7 IV's): 0x400F SET_FILE_PATH, 0x4011 GET_FILE2. The write (0x4010), delete (0x4012) and format (0x4003)
-# commands are not on the list.
+# Category 0x1001 codes are the A7C's own (libsencore.so routing rows, a7c_map C7-F004, identical to the A7 III's
+# and the A7 IV's): 0x4002 JIRITSU_MOUNT (00 00 / 00 01 only), 0x400F SET_FILE_PATH, 0x4011 GET_FILE2. The write
+# (0x4010), delete (0x4012) and format (0x4003) commands, and memory-card mount (01 00) are refused.
 RULES = {
     (c.PFUNC_PRODUCT_INFO, 0x0000, 0x001F): ("READ_HASP", lambda p: p == b"\x00"),
     (c.PFUNC_ADJUST, 0x1001, 0x400F): ("SET_FILE_PATH", lambda p: p[:1] == b"\x00" and p[1:] in PATHS),
     (c.PFUNC_ADJUST, 0x1001, 0x4011): ("GET_FILE2", lambda p: p == b"\x00\xff\x00"),
+    (c.PFUNC_ADJUST, 0x1001, JIRITSU_MOUNT): ("JIRITSU_MOUNT", lambda p: p in (MOUNT_FORM, UNMOUNT_FORM)),
 }
+
+
+class MountGuard(c.ServiceGuard):
+    """Extends CT1's ServiceGuard with stateful JIRITSU_MOUNT enforcement: at most one 00 00 mount per session,
+    and 00 01 unmount only once if this session mounted the service partition."""
+
+    def __init__(self, senser_device, session, rules=None):
+        super().__init__(senser_device, session, rules)
+        self.mounted = False
+        self._mount_used = False
+        self._unmount_used = False
+
+    def send(self, pFunc, data, oData=None):
+        name = c.classify_service_packet(pFunc, data, self.rules)  # raises before any write
+        if name == "JIRITSU_MOUNT":
+            form = bytes(data[4:])
+            if form == MOUNT_FORM and (self.mounted or getattr(self, "_mount_used", False)):
+                raise c.GuardRefusal("a second JIRITSU_MOUNT in one session")
+            if form == UNMOUNT_FORM and (not self.mounted or getattr(self, "_unmount_used", False)):
+                raise c.GuardRefusal("JIRITSU_MOUNT unmount form when this session did not mount the service partition")
+            if form == MOUNT_FORM:
+                self._mount_used = True
+            elif form == UNMOUNT_FORM:
+                self._unmount_used = True
+            try:
+                response, out = super().send(pFunc, data, oData)
+            finally:
+                if form == UNMOUNT_FORM:
+                    self.mounted = False
+            status = struct.unpack_from("<I", out)[0] if len(out) >= 4 else None
+            if response == 0 and form == MOUNT_FORM and status == 0:
+                self.mounted = True
+            return response, out
+        return super().send(pFunc, data, oData)
 
 
 def safe_name(path):
@@ -106,6 +154,48 @@ def read_file(camera, path):
     return status, answer[4:]
 
 
+def _mount_status_name(status):
+    return "ok" if status == 0 else STATUS_NAMES.get(status, "unknown status")
+
+
+def mount_service_partition(session, camera):
+    """Lazy JIRITSU_MOUNT (00 00) fallback after DeviceInfo.xml returns 0x10000004.
+
+    On ILCE-7C 2.03, /sbin/init mounts /dev/nflasha10 (vfat) on /tmp and nothing creates /tmp/jiritsu.
+    adj_cmd_get_file2 mounts /dev/nflasha6 on /tmp/jiritsu without calling sys_dir_create first, whereas
+    cmd_mount (00 00) creates /tmp/jiritsu and mounts /dev/nflasha6 there.
+    """
+    session.say("  service partition is not mounted (status 0x%08x); sending JIRITSU_MOUNT (00 00) and reading again"
+                % ST_NO_MOUNT)
+    answer = camera._sendAdjustControlPacket(0x1001, JIRITSU_MOUNT, MOUNT_FORM)
+    mount_status = struct.unpack_from("<I", answer)[0] if len(answer) >= 4 else None
+    mount_name = _mount_status_name(mount_status)
+    session.results["jiritsu_mount"] = {"status": mount_status, "status_name": mount_name}
+    status_hex = "0x%08x" % mount_status if isinstance(mount_status, int) else str(mount_status)
+    session.say("  JIRITSU_MOUNT (mount): status %s (%s)" % (status_hex, mount_name))
+    if mount_status != 0:
+        raise c.StopTest("JIRITSU_MOUNT (mount) failed with status %s (%s); nothing more is read"
+                         % (status_hex, mount_name))
+
+
+def release_service_partition(session, camera, guard):
+    """Unmount /tmp/jiritsu (00 01) if this session mounted it. Never masks a prior StopTest."""
+    if not guard.mounted:
+        return
+    try:
+        answer = camera._sendAdjustControlPacket(0x1001, JIRITSU_MOUNT, UNMOUNT_FORM)
+        unmount_status = struct.unpack_from("<I", answer)[0] if len(answer) >= 4 else None
+        unmount_name = _mount_status_name(unmount_status)
+        session.results.setdefault("jiritsu_mount", {}).update(
+            unmount_status=unmount_status, unmount_status_name=unmount_name)
+        status_hex = "0x%08x" % unmount_status if isinstance(unmount_status, int) else str(unmount_status)
+        session.say("  JIRITSU_MOUNT (unmount): status %s (%s)" % (status_hex, unmount_name))
+    except Exception as exc:
+        session.results.setdefault("jiritsu_mount", {})["unmount_error"] = "%s: %s" % (type(exc).__name__, exc)
+        session.say("  JIRITSU_MOUNT (unmount) failed (%s); the service partition may stay mounted until power-off"
+                    % exc)
+
+
 def outcome(row, want):
     """match / differs / not compared (camera answered with a non-zero status) / no reference."""
     if row.get("status") not in (0, None):
@@ -115,7 +205,22 @@ def outcome(row, want):
     return "match" if (row["bytes"], row["sha256"]) == (want["bytes"], want["sha256"]) else "differs"
 
 
+def _install_mount_guard(session, camera):
+    existing = getattr(getattr(getattr(camera, "dev", None), "sendSenserPacket", None), "__self__", None)
+    if isinstance(existing, MountGuard):
+        return existing
+    return MountGuard(camera.dev, session, RULES)
+
+
 def body(session, camera, expected):
+    guard = _install_mount_guard(session, camera)
+    try:
+        _body_reads(session, camera, expected)
+    finally:
+        release_service_partition(session, camera, guard)
+
+
+def _body_reads(session, camera, expected):
     hasp = camera.readHasp()
     session.save_bytes("hasp.bin", hasp)
     session.results["hasp_bytes"] = len(hasp)
@@ -126,7 +231,15 @@ def body(session, camera, expected):
         rows.append(row)
         try:
             status, data = read_file(camera, path)
-        except c.GuardRefusal:
+            if known and status == ST_NO_MOUNT:
+                digest = hashlib.sha256(data).hexdigest()
+                row.update(status=status, status_name=STATUS_NAMES.get(status, "unknown status"),
+                           bytes=len(data), sha256=digest, outcome="not compared")
+                if expected.get(path):
+                    row["matches_203"] = False
+                mount_service_partition(session, camera)
+                status, data = read_file(camera, path)
+        except (c.GuardRefusal, c.StopTest):
             raise
         except Exception as exc:
             row["error"] = "%s: %s" % (type(exc).__name__, exc)
@@ -188,32 +301,56 @@ def stand_in_files():
     return files, expected
 
 
-def sim_driver(files, statuses):
-    """The CT1 simulated service device; paths in `statuses` answer that inner status word with no data."""
+def sim_driver(files, statuses, fault=None):
+    """The CT1 simulated service device; paths in `statuses` answer that inner status word with no data.
+    fault='nomount' simulates a camera without /tmp/jiritsu (0x10000004 until JIRITSU_MOUNT 00 00);
+    fault='mountfail' simulates JIRITSU_MOUNT 00 00 failing with 0x1000000D."""
     import ct1_sim
 
     class StatusSim(ct1_sim.SimDriver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.mounted = fault not in ("nomount", "mountfail")
+            self.mount_log = []
+
         def _handle(self, pfunc, body):
-            name_code = struct.unpack_from("<HH", body, 0) if len(body) >= 4 else None
-            if name_code == (0x1001, 0x4011) and self._path in statuses:
-                c.classify_service_packet(pfunc, body, self.rules)
-                return 0, struct.pack("<I", statuses[self._path])
+            try:
+                name = c.classify_service_packet(pfunc, body, self.rules)
+            except c.GuardRefusal as exc:
+                self.unexpected.append(("service packet", pfunc, body[:16].hex(), str(exc)))
+                return 0xEE, b""
+            if name == "JIRITSU_MOUNT":
+                form = bytes(body[4:])
+                self.mount_log.append(form.hex())
+                if form == MOUNT_FORM:
+                    if fault == "mountfail":
+                        return 0, struct.pack("<I", 0x1000000D)
+                    self.mounted = True
+                else:
+                    self.mounted = False
+                return 0, struct.pack("<I", 0)
+            if name == "GET_FILE2":
+                if not self.mounted:
+                    return 0, struct.pack("<I", ST_NO_MOUNT)
+                if self._path in statuses:
+                    return 0, struct.pack("<I", statuses[self._path])
             return super()._handle(pfunc, body)
 
     return StatusSim("senser", files=files, rules=RULES)
 
 
-def sim_run(files, expected, statuses=None):
+def sim_run(files, expected, statuses=None, fault=None, runner=None):
     """One full run against the simulated camera. Returns (session, msc driver, service driver)."""
     import ct1_sim
     c.use_pmca()
     session = c.Session("sim", write=False, test=TEST)
     msc = ct1_sim.SimDriver("msc")
-    senser = sim_driver(files, statuses or {})
+    senser = sim_driver(files, statuses or {}, fault=fault)
+    fn = runner or (lambda cam: body(session, cam, expected))
     with contextlib.redirect_stdout(io.StringIO()):
         s2.phase_a(session, msc)
         try:
-            s2.service_session(session, senser, lambda cam: body(session, cam, expected), RULES)
+            s2.service_session(session, senser, fn, RULES)
         except c.StopTest as exc:
             session.results["stopped"] = str(exc)
     return session, msc, senser
@@ -264,15 +401,16 @@ def selftest():
             failures.append(name)
 
     files, expected = stand_in_files()
-    # 1. normal run
+    # 1. normal run (pre-mounted unit: zero JIRITSU_MOUNT packets)
     session, msc, senser = sim_run(files, expected)
     rows = session.results.get("files", [])
     check("normal run reads all %d files" % len(FILES), len(rows) == len(FILES), str(session.results.get("stopped")))
     check("normal run verdict is 2.03 CONFIRMED", session.results.get("verdict", "").startswith("2.03 CONFIRMED:"))
     check("simulated camera saw nothing off the list", not msc.unexpected and not senser.unexpected)
     names = [e["name"] for e in session.events if e["kind"] == "service_out"]
-    check("only READ_HASP / SET_FILE_PATH / GET_FILE2 were sent",
-          set(names) <= {"READ_HASP", "SET_FILE_PATH", "GET_FILE2"} and names.count("GET_FILE2") == len(FILES))
+    check("pre-mounted unit sends only READ_HASP / SET_FILE_PATH / GET_FILE2",
+          set(names) <= {"READ_HASP", "SET_FILE_PATH", "GET_FILE2"} and names.count("GET_FILE2") == len(FILES)
+          and senser.mount_log == [])
     vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
     check("stop request sent at the end", vendor[-1:] == ["STOP_SENSER"])
     # 2a. known answer differs -> stop after the first file
@@ -283,8 +421,8 @@ def selftest():
           len(session.results.get("files", [])) == 1 and "known-answer" in session.results.get("stopped", ""))
     vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
     check("  ... and still sends the stop request", vendor[-1:] == ["STOP_SENSER"])
-    # 2b. known answer cannot be read -> report the camera status, not a firmware mismatch
-    session, _m, _s = sim_run(files, expected, {wire(FILES[0][0]): 0x10000004})
+    # 2b. known answer still cannot be read after mount -> report camera status, not a firmware mismatch
+    session, _m, senser = sim_run(files, expected, {wire(FILES[0][0]): ST_NO_MOUNT})
     rows = session.results.get("files", [])
     stopped = session.results.get("stopped", "")
     check("known-answer mount failure is named",
@@ -293,7 +431,36 @@ def selftest():
     check("known-answer read failure is not called a mismatch",
           "could not be read" in stopped and "0x10000004" in stopped and "does not match" not in stopped, stopped)
     vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
-    check("  ... and still sends the stop request", vendor[-1:] == ["STOP_SENSER"])
+    check("  ... and still unmounts and sends the stop request",
+          senser.mount_log == ["0000", "0001"] and not senser.mounted and vendor[-1:] == ["STOP_SENSER"])
+    # 2c. unmounted unit (no /tmp/jiritsu -> 0x10000004 -> JIRITSU_MOUNT 00 00 -> retry -> 2.03 CONFIRMED -> 00 01)
+    session, msc, senser = sim_run(files, expected, fault="nomount")
+    names = [e["name"] for e in session.events if e["kind"] == "service_out"]
+    vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
+    check("unmounted unit: lazy mount -> 2.03 CONFIRMED -> unmount",
+          not session.results.get("stopped") and not msc.unexpected and not senser.unexpected
+          and session.results.get("verdict", "").startswith("2.03 CONFIRMED:")
+          and senser.mount_log == ["0000", "0001"] and not senser.mounted
+          and names.count("JIRITSU_MOUNT") == 2 and names[-1] == "JIRITSU_MOUNT"
+          and vendor[-1:] == ["STOP_SENSER"])
+    # 2d. unmounted unit + mid-session mismatch -> still unmounts before STOP_SENSER
+    session, _m, senser = sim_run(bad, expected, fault="nomount")
+    names = [e["name"] for e in session.events if e["kind"] == "service_out"]
+    vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
+    check("unmounted unit + mismatch: still unmounts before STOP_SENSER",
+          "known-answer" in session.results.get("stopped", "")
+          and senser.mount_log == ["0000", "0001"] and not senser.mounted
+          and names[-1] == "JIRITSU_MOUNT" and vendor[-1:] == ["STOP_SENSER"])
+    # 2e. unmounted unit where JIRITSU_MOUNT 00 00 fails -> stops cleanly, no 00 01 sent, still sends STOP_SENSER
+    session, _m, senser = sim_run(files, expected, fault="mountfail")
+    names = [e["name"] for e in session.events if e["kind"] == "service_out"]
+    vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
+    stopped = session.results.get("stopped", "")
+    check("mount failure: stops cleanly with status, no unmount, STOP_SENSER sent",
+          "JIRITSU_MOUNT" in stopped and "0x1000000d" in stopped and "could not create /tmp/jiritsu" in stopped
+          and senser.mount_log == ["0000"] and not senser.mounted
+          and names == ["READ_HASP", "SET_FILE_PATH", "GET_FILE2", "JIRITSU_MOUNT"]
+          and vendor[-1:] == ["STOP_SENSER"], stopped)
     # 3. a required file differs -> all read, verdict NOT MATCHING
     bad = dict(files)
     orig = files[wire("/system/av-cam.bin")]
@@ -326,6 +493,10 @@ def selftest():
             ("file write (0x4010)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4010) + b"\x00\xff\x00ab"),
             ("file delete (0x4012)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4012) + b"\x00\xff"),
             ("format (0x4003)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4003) + b"\x00"),
+            ("memory-card mount (0x4002 01 00)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4002) + b"\x01\x00"),
+            ("mount bad payload (0x4002 empty)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4002)),
+            ("mount bad payload (0x4002 00)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4002) + b"\x00"),
+            ("mount bad payload (0x4002 000000)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4002) + b"\x00\x00\x00"),
             ("Jiritsu start (0x4004)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4004) + b"\x00"),
             ("firmware update (0x4006)", c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, 0x4006) + b"\x00"),
             ("backup read (0x603/5)", c.PFUNC_ADJUST, struct.pack("<HH", 0x0603, 0x0005) + b"\x01"),
@@ -337,6 +508,20 @@ def selftest():
             check("guard refuses %s" % label, False, "was allowed")
         except c.GuardRefusal:
             check("guard refuses %s" % label, True)
+    # 7b. stateful MountGuard refuses unmount without mount and double mount
+    g = MountGuard.__new__(MountGuard)
+    g.mounted, g.rules, g._mount_used, g._unmount_used = False, RULES, False, False
+    try:
+        g.send(c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, JIRITSU_MOUNT) + UNMOUNT_FORM)
+        check("guard refuses unmount without this session's mount", False, "was allowed")
+    except c.GuardRefusal:
+        check("guard refuses unmount without this session's mount", True)
+    g.mounted = True
+    try:
+        g.send(c.PFUNC_ADJUST, struct.pack("<HH", 0x1001, JIRITSU_MOUNT) + MOUNT_FORM)
+        check("guard refuses double mount in one session", False, "was allowed")
+    except c.GuardRefusal:
+        check("guard refuses double mount in one session", True)
     # 8. dry-run listing
     lines, _session = dry_run_lines()
     text = "\n".join(lines)
