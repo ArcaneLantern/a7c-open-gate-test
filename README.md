@@ -2,7 +2,7 @@
 
 This is the first camera step for the Sony A7C (ILCE-7C) on firmware 2.03. It is the A7 III kit 1 adapted to the A7C. The goals are the same as for the A7 III: open gate (full-height 3:2 video), the video encoder, and 10-bit recording.
 
-**This kit only reads. It changes nothing in the camera: no setting, no file, no memory.**
+**This kit only reads. It modifies no firmware, settings, files, or camera memory** (on units without `/tmp/jiritsu`, it temporarily creates and removes that mount directory via `JIRITSU_MOUNT` during the session).
 
 It answers four questions before anything else is built for this camera:
 

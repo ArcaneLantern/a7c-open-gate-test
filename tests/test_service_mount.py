@@ -2,8 +2,10 @@ import contextlib
 import io
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "windows/tools/camera_tests/K1_readonly"))
@@ -176,6 +178,117 @@ class ServiceMountTests(unittest.TestCase):
         for code in (0x10000004, 0x10000005, 0x1000000D, 0x1000000E):
             self.assertIn(code, c7_check.STATUS_NAMES)
             self.assertNotEqual(c7_check.STATUS_NAMES[code], "unknown status")
+
+    def test_closing_note_premounted_keeps_original_wording(self):
+        session, _msc, _sim = c7_check.sim_run(self.files, self.expected)
+        self.assertEqual(c7_check.closing_note(session), "Nothing was written to the camera.")
+
+    def test_closing_note_mount_fallback_clean_unmount(self):
+        session, _msc, _sim = c7_check.sim_run(self.files, self.expected, fault="nomount")
+        note = c7_check.closing_note(session)
+        self.assertEqual(
+            note,
+            "/tmp/jiritsu was temporarily created and removed to mount the service partition; "
+            "no firmware, settings, or camera memory were modified.",
+        )
+        self.assertNotIn("Nothing was written to the camera.", note)
+
+    def test_closing_note_unmount_non_zero_status(self):
+        session, _msc, sim = c7_check.sim_run(self.files, self.expected, fault="unmountfail")
+        self.assertNotIn("stopped", session.results)
+        self.assertEqual(sim.mount_log, ["0000", "0001"])
+        note = c7_check.closing_note(session)
+        self.assertIn("0x1000000e", note)
+        self.assertIn("could not remove /tmp/jiritsu", note)
+        self.assertIn("/tmp/jiritsu may remain", note)
+        self.assertNotIn("was temporarily created and removed", note)
+
+        session_umount_err = c.Session("sim", write=False, test=c7_check.TEST)
+        session_umount_err.results["jiritsu_mount"] = {
+            "status": 0,
+            "status_name": "ok",
+            "unmount_status": 0x10000005,
+            "unmount_status_name": "service partition did not unmount",
+        }
+        note_5 = c7_check.closing_note(session_umount_err)
+        self.assertIn("0x10000005", note_5)
+        self.assertIn("service partition did not unmount", note_5)
+        self.assertIn("/tmp/jiritsu may remain", note_5)
+
+        session_none = c.Session("sim", write=False, test=c7_check.TEST)
+        session_none.results["jiritsu_mount"] = {
+            "status": 0,
+            "status_name": "ok",
+            "unmount_status": None,
+            "unmount_status_name": "unknown status",
+        }
+        note_none = c7_check.closing_note(session_none)
+        self.assertIn("None", note_none)
+        self.assertIn("/tmp/jiritsu may remain", note_none)
+
+    def test_closing_note_unmount_exception_and_missing_unmount(self):
+        class FailingUnmountCamera:
+            def _sendAdjustControlPacket(self, _cat, _code, _payload):
+                raise RuntimeError("USB disconnect")
+
+        guard = c7_check.MountGuard.__new__(c7_check.MountGuard)
+        guard.mounted = True
+        session = c.Session("sim", write=False, test=c7_check.TEST)
+        session.results["jiritsu_mount"] = {"status": 0, "status_name": "ok"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            c7_check.release_service_partition(session, FailingUnmountCamera(), guard)
+        note = c7_check.closing_note(session)
+        self.assertIn("RuntimeError: USB disconnect", note)
+        self.assertIn("/tmp/jiritsu may remain", note)
+        self.assertNotIn("was temporarily created and removed", note)
+
+        session_no_unmount = c.Session("sim", write=False, test=c7_check.TEST)
+        session_no_unmount.results["jiritsu_mount"] = {"status": 0, "status_name": "ok"}
+        note_missing = c7_check.closing_note(session_no_unmount)
+        self.assertIn("did not run", note_missing)
+        self.assertIn("/tmp/jiritsu may remain", note_missing)
+
+    def test_closing_note_failed_mount(self):
+        session, _msc, _sim = c7_check.sim_run(self.files, self.expected, fault="mountfail")
+        note = c7_check.closing_note(session)
+        self.assertIn("0x1000000d", note)
+        self.assertIn("could not create /tmp/jiritsu", note)
+        self.assertIn("did not succeed", note)
+        self.assertNotIn("Nothing was written to the camera.", note)
+
+    def test_main_prints_expected_closing_line_for_premounted_and_fallback(self):
+        for fault, expected_line in (
+            (None, "Nothing was written to the camera."),
+            (
+                "nomount",
+                "/tmp/jiritsu was temporarily created and removed to mount the service partition; "
+                "no firmware, settings, or camera memory were modified.",
+            ),
+            (
+                "unmountfail",
+                "No firmware, settings, or camera memory were modified, but JIRITSU_MOUNT (unmount) "
+                "returned 0x1000000e (could not remove /tmp/jiritsu); /tmp/jiritsu may remain on the camera.",
+            ),
+        ):
+            c.use_pmca()
+            senser = c7_check.sim_driver(self.files, {}, fault=fault)
+            orig_session = c.Session
+
+            def make_session(stage, write=True, root=None, test="CT1"):
+                return orig_session(stage, write=False, root=root, test=test)
+
+            out = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["c7_check.py", "--go", "--firmware-shown", "2.03"]),
+                mock.patch.object(c7_check, "EXPECTED", self.expected),
+                mock.patch.object(c7_check.s2, "connect", return_value=senser),
+                mock.patch.object(c, "Session", side_effect=make_session),
+                mock.patch.object(c, "print_pnp", return_value=[]),
+                mock.patch.object(time, "sleep", return_value=None),
+                contextlib.redirect_stdout(out),
+            ):
+                c7_check.main()
+            self.assertIn(expected_line, out.getvalue().splitlines())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""A7C (ILCE-7C, firmware 2.03) kit 1: read-only service-mode check. Nothing is written to the camera.
+"""A7C (ILCE-7C, firmware 2.03) kit 1: read-only service-mode check. No firmware, settings, or camera memory are modified.
 
 Port of the A7 III kit 1 (a7m3_map/camera_tests/K1_readonly/m3_check.py, m3kit1_v1). Same session, same file-read
 commands, same guard. Changes for the A7C:
@@ -27,7 +27,8 @@ What it does, in one service session (camera in USB Mass Storage mode):
 Only four service commands can leave the PC: READ_HASP, SET_FILE_PATH (for the paths above only), GET_FILE2, and
 JIRITSU_MOUNT (00 00 once if DeviceInfo.xml returns 0x10000004, and 00 01 once on exit if this session mounted it).
 The guards in CT1_usb_first_contact/ct1_common.py and MountGuard here refuse anything else before a byte is sent.
-No setting, file or memory is written; no settings backup is read (it would carry personal data).
+No setting, firmware, file, or camera memory is written (on units without /tmp/jiritsu, JIRITSU_MOUNT temporarily
+creates and removes that mount directory); no settings backup is read (it would carry personal data).
 
   python -I -B c7_check.py --dry-run                    list exactly what would be sent (simulated camera)
   python -I -B c7_check.py --selftest                   run the checks against the simulated camera
@@ -196,6 +197,33 @@ def release_service_partition(session, camera, guard):
                     % exc)
 
 
+def closing_note(session):
+    """Summary line printed after a completed live run."""
+    jm = session.results.get("jiritsu_mount")
+    if not jm:
+        return "Nothing was written to the camera."
+    status = jm.get("status")
+    if status != 0:
+        status_hex = "0x%08x" % status if isinstance(status, int) else str(status)
+        status_name = jm.get("status_name") or _mount_status_name(status)
+        return ("JIRITSU_MOUNT (mount) did not succeed (%s, %s); no firmware, settings, or camera memory "
+                "were modified." % (status_hex, status_name))
+    if jm.get("unmount_status") == 0 and not jm.get("unmount_error"):
+        return ("/tmp/jiritsu was temporarily created and removed to mount the service partition; "
+                "no firmware, settings, or camera memory were modified.")
+    if jm.get("unmount_error"):
+        return ("No firmware, settings, or camera memory were modified, but JIRITSU_MOUNT (unmount) "
+                "failed (%s); /tmp/jiritsu may remain on the camera." % jm["unmount_error"])
+    if "unmount_status" in jm:
+        ustatus = jm.get("unmount_status")
+        status_hex = "0x%08x" % ustatus if isinstance(ustatus, int) else str(ustatus)
+        uname = jm.get("unmount_status_name") or _mount_status_name(ustatus)
+        return ("No firmware, settings, or camera memory were modified, but JIRITSU_MOUNT (unmount) "
+                "returned %s (%s); /tmp/jiritsu may remain on the camera." % (status_hex, uname))
+    return ("No firmware, settings, or camera memory were modified, but JIRITSU_MOUNT (unmount) "
+            "did not run; /tmp/jiritsu may remain on the camera.")
+
+
 def outcome(row, want):
     """match / differs / not compared (camera answered with a non-zero status) / no reference."""
     if row.get("status") not in (0, None):
@@ -304,13 +332,14 @@ def stand_in_files():
 def sim_driver(files, statuses, fault=None):
     """The CT1 simulated service device; paths in `statuses` answer that inner status word with no data.
     fault='nomount' simulates a camera without /tmp/jiritsu (0x10000004 until JIRITSU_MOUNT 00 00);
-    fault='mountfail' simulates JIRITSU_MOUNT 00 00 failing with 0x1000000D."""
+    fault='mountfail' simulates JIRITSU_MOUNT 00 00 failing with 0x1000000D;
+    fault='unmountfail' simulates JIRITSU_MOUNT 00 01 failing with 0x1000000E."""
     import ct1_sim
 
     class StatusSim(ct1_sim.SimDriver):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.mounted = fault not in ("nomount", "mountfail")
+            self.mounted = fault not in ("nomount", "mountfail", "unmountfail")
             self.mount_log = []
 
         def _handle(self, pfunc, body):
@@ -328,6 +357,8 @@ def sim_driver(files, statuses, fault=None):
                     self.mounted = True
                 else:
                     self.mounted = False
+                    if fault == "unmountfail":
+                        return 0, struct.pack("<I", 0x1000000E)
                 return 0, struct.pack("<I", 0)
             if name == "GET_FILE2":
                 if not self.mounted:
@@ -413,6 +444,8 @@ def selftest():
           and senser.mount_log == [])
     vendor = [e["name"] for e in session.events if e["kind"] == "usb_vendor_out"]
     check("stop request sent at the end", vendor[-1:] == ["STOP_SENSER"])
+    check("pre-mounted closing note says nothing was written",
+          closing_note(session) == "Nothing was written to the camera.")
     # 2a. known answer differs -> stop after the first file
     bad = dict(files)
     bad[wire(FILES[0][0])] = b"<not the 2.03 file/>"
@@ -443,6 +476,9 @@ def selftest():
           and senser.mount_log == ["0000", "0001"] and not senser.mounted
           and names.count("JIRITSU_MOUNT") == 2 and names[-1] == "JIRITSU_MOUNT"
           and vendor[-1:] == ["STOP_SENSER"])
+    note = closing_note(session)
+    check("unmounted closing note mentions temporary /tmp/jiritsu",
+          "/tmp/jiritsu" in note and "Nothing was written to the camera." not in note, note)
     # 2d. unmounted unit + mid-session mismatch -> still unmounts before STOP_SENSER
     session, _m, senser = sim_run(bad, expected, fault="nomount")
     names = [e["name"] for e in session.events if e["kind"] == "service_out"]
@@ -461,6 +497,12 @@ def selftest():
           and senser.mount_log == ["0000"] and not senser.mounted
           and names == ["READ_HASP", "SET_FILE_PATH", "GET_FILE2", "JIRITSU_MOUNT"]
           and vendor[-1:] == ["STOP_SENSER"], stopped)
+    # 2f. unmounted unit where JIRITSU_MOUNT 00 01 returns non-zero -> closing note warns /tmp/jiritsu may remain
+    session, _m, senser = sim_run(files, expected, fault="unmountfail")
+    note = closing_note(session)
+    check("unmount failure closing note warns /tmp/jiritsu may remain",
+          not session.results.get("stopped") and senser.mount_log == ["0000", "0001"]
+          and "0x1000000e" in note and "/tmp/jiritsu may remain" in note, note)
     # 3. a required file differs -> all read, verdict NOT MATCHING
     bad = dict(files)
     orig = files[wire("/system/av-cam.bin")]
@@ -576,7 +618,7 @@ def main():
             import time
             time.sleep(3)
             c.print_pnp(session, "after the stop request")
-        print("Nothing was written to the camera.")
+        print(closing_note(session))
 
 
 if __name__ == "__main__":
