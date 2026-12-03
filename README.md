@@ -2,7 +2,7 @@
 
 This is the first camera step for the Sony A7C (ILCE-7C) on firmware 2.03. It is the A7 III kit 1 adapted to the A7C. The goals are the same as for the A7 III: open gate (full-height 3:2 video), the video encoder, and 10-bit recording.
 
-**This kit only reads. It changes nothing in the camera: no setting, no file, no memory.**
+**This kit only reads. It modifies no firmware, settings, files, or camera memory** (on units without `/tmp/jiritsu`, it temporarily creates and removes that mount directory via `JIRITSU_MOUNT` during the session).
 
 It answers four questions before anything else is built for this camera:
 
@@ -32,7 +32,7 @@ One USB session with the camera in Mass Storage mode:
 
 4. It always ends with the stop request. The camera then leaves service mode; switch it off and on if it does not return to normal.
 
-Only three service commands can be sent: `READ_HASP`, `SET_FILE_PATH` (for the paths above only) and `GET_FILE2`. The script refuses anything else before a byte leaves the PC: write, delete, format, settings commands, memory commands. `selftest.cmd` shows this.
+Only four service commands can be sent: `READ_HASP`, `SET_FILE_PATH` (for the paths above only), `GET_FILE2`, and — only if `DeviceInfo.xml` returns `0x10000004` (`service partition did not mount`) — `JIRITSU_MOUNT` (`00 00` once to create `/tmp/jiritsu` and mount `/dev/nflasha6`, then `00 01` at session end to unmount and remove `/tmp/jiritsu`). Cameras that already have `/tmp/jiritsu` receive zero `JIRITSU_MOUNT` packets. The script refuses anything else before a byte leaves the PC: write, delete, format, memory-card mount (`01 00`), settings commands, memory commands. `selftest.cmd` shows this.
 
 The settings backup is **not** read, because it would carry personal data. Large files are not saved, only their size and checksum.
 
@@ -73,6 +73,7 @@ macOS is not supported by this kit yet.
 |---|---|
 | Stops before "Authenticating", or the login fails | The service route used by every other kit does not work on this body. Nothing more can be built until another way in is found. |
 | Login passes, but `DeviceInfo.xml` does not answer or differs | The login works but the file commands do not. Later steps that load a helper the way the A7 IV kits do cannot work yet. |
+| `JIRITSU_MOUNT` fails after `0x10000004` | The camera lacked `/tmp/jiritsu` and `JIRITSU_MOUNT` (`00 00`) also returned an error (for example `0x1000000d`). Nothing more is read and the stop request is sent. |
 | `2.03 CONFIRMED` | The camera runs exactly the software that was analysed. Addresses and patches worked out from the 2.03 update apply to it. |
 | `2.03 CONFIRMED BY THE FILES THAT COULD BE READ` | Almost the same, with one gap: `av-cam.bin` was too large for the camera's service buffer, so its version rests on the other files only. That is weaker evidence. A later memory read can check `av-cam.bin` directly. |
 | `NOT MATCHING` | The camera's software differs from the 2.03 update. Nothing that depends on addresses is built until we know which version it runs. |
